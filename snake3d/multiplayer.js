@@ -8,6 +8,8 @@ let state = null, world = null, level = null, renderer = null, paused = false;
 let busy = false, generation = 0, lastReply = 0, lastState = 0, lastFrame = performance.now();
 let rosterKey = '', scoreKey = '', disconnected = true, lastControl = null;
 let skipRecoveryBacklog = false, awaitingFreshInput = false;
+let replayEpoch = null, replayNeedsRestart = false, pendingAudioPosition = null;
+let replayAnchor = { position: 0, received: 0 };
 const selected = new Set(), demoLevels = new Map();
 
 async function request(path, body) {
@@ -52,10 +54,13 @@ function rebuildWorld() {
 
 function updateState(next) {
   state = next;
-  const cooperative = state.mode === 'cooperative', demo = state.input_mode === 'demo';
-  $('input-badge').textContent = demo ? 'DEMO · SIMULATED' : 'LIVE · MICROPHONES';
-  $('input-badge').className = `badge ${demo ? 'demo' : 'live'}`;
+  const cooperative = state.mode === 'cooperative', demo = state.input_mode === 'demo', replay = state.input_mode === 'replay';
+  $('input-badge').textContent = replay ? 'AUDIO REPLAY · ASSIGNED DIRECTION' : demo ? 'DEMO · SIMULATED' : 'LIVE · MICROPHONES';
+  $('input-badge').className = `badge ${replay ? 'replay' : demo ? 'demo' : 'live'}`;
+  document.querySelector('nav[aria-label="Game modes"]').hidden = replay;
+  document.querySelector('.game-actions').hidden = replay;
   document.querySelectorAll('[data-mode]').forEach(button => {
+    button.disabled = busy || replay;
     button.classList.toggle('active', button.dataset.mode === state.mode);
     button.setAttribute('aria-pressed', String(button.dataset.mode === state.mode));
   });
@@ -74,17 +79,31 @@ function updateState(next) {
     : 'Keywords identify players regardless of their position. Speak one keyword clearly at a time.';
   $('registered-count').textContent = cooperative ? `${state.players.filter(p => p.registered).length} / ${state.players.length}` : `${state.players.length} snakes`;
   $('live-status').textContent = typeof state.status === 'string' ? state.status : (demo ? 'Synthetic events only. Connect hardware for a live demonstration.' : 'Listening for array audio.');
-  $('calibration-link').hidden = demo;
+  $('calibration-link').hidden = demo || replay;
+  $('roster-panel').hidden = replay;
+  $('replay-panel').hidden = !replay;
   $('demo-panel').hidden = !demo;
   $('demo-cooperative').hidden = !cooperative;
   $('demo-competitive').hidden = cooperative;
-  const key = JSON.stringify([state.mode, demo, state.players, state.registration?.player_id]);
+  if (replay) {
+    $('mode-title').textContent = 'Your recording in motion';
+    $('mode-kicker').textContent = 'RECORDED SOUND · ONE ASSIGNED PLAYER';
+    $('control-title').textContent = 'Recorded strength. Assigned direction.';
+    const channelLabel = state.replay?.source_channels === 1 ? 'mono' : 'stereo';
+    $('control-help').textContent = `This ${channelLabel} recording is not the eight synchronized microphone channels. Sound direction is assigned for this replay; it is not estimated from the recording. Detected transient candidates change the snake’s speed. They have not been verified by the live clap classifier.`;
+    $('arena-help').textContent = 'The audio and replay controls start together. The snake keeps the latest command between detected transients. Its actual motion can slow or stop at LiDAR obstacles, even while a speed command remains nonzero.';
+    $('keyboard-help').textContent = 'Space · replay play / pause';
+    updateReplayState(state.replay);
+  } else {
+    $('keyboard-help').textContent = 'Space · pause';
+  }
+  const key = JSON.stringify([state.mode, state.input_mode, state.players, state.registration?.player_id]);
   if (key !== rosterKey) { rosterKey = key; renderRoster(); }
   $('diagnostics').textContent = describeDiagnostics(state.diagnostics);
 }
 
 function renderRoster() {
-  const cooperative = state.mode === 'cooperative', demo = state.input_mode === 'demo';
+  const cooperative = state.mode === 'cooperative', demo = state.input_mode === 'demo', replay = state.input_mode === 'replay';
   $('roster').replaceChildren();
   if (!cooperative) {
     const previous = $('demo-word').value;
@@ -104,7 +123,7 @@ function renderRoster() {
     const listening = state.registration?.player_id === player.id;
     const angles = player.registered ? `${Math.round(player.azimuth || 0)}° azimuth · ${player.elevation == null ? 'elevation uncalibrated' : `${Math.round(player.elevation)}° elevation`}` : 'Direction not registered';
     name.append(element('small', '', listening ? 'Listening — clap alone now' : angles)); main.append(name);
-    if (!demo) {
+    if (!demo && !replay) {
       const button = element('button', '', listening ? 'Listening…' : player.registered ? 'Re-register' : 'Register');
       button.type = 'button'; button.disabled = busy || Boolean(state.registration?.player_id);
       button.addEventListener('click', () => mutate(() => request('/api/mp/register', { player_id: player.id, action: 'listen' }), false));
@@ -147,11 +166,14 @@ function showControl(control) {
   lastControl = control;
   awaitingFreshInput = false;
   if (control.stop) {
-    $('last-input').textContent = describeStop(control);
+    $('last-input').textContent = control.source === 'replay-pause' ? 'Recording paused. The snake is held in place.'
+      : control.source === 'replay-end' ? 'Recording finished. The snake has stopped.' : describeStop(control);
     $('resultant').textContent = 'Stopped · 0.00 m/s';
   } else {
     const names = (control.contributors || []).map(p => playerName(p.player_id));
-    $('last-input').textContent = names.length ? `${names.join(' + ')} → ${playerName(control.snake_id)}` : `${control.keyword || 'Keyword'} → ${playerName(control.snake_id)}`;
+    $('last-input').textContent = state.input_mode === 'replay'
+      ? `Recorded transient candidate → ${playerName(control.snake_id)} · assigned direction`
+      : names.length ? `${names.join(' + ')} → ${playerName(control.snake_id)}` : `${control.keyword || 'Keyword'} → ${playerName(control.snake_id)}`;
     $('resultant').textContent = `${playerName(control.snake_id)} · ${Number(control.speed).toFixed(2)} m/s`;
   }
 }
@@ -176,10 +198,14 @@ async function mutate(action, reset = true) {
 }
 
 document.querySelectorAll('[data-mode]').forEach(button => button.addEventListener('click', () => {
+  if (state?.input_mode === 'replay') return;
   if (state?.mode !== button.dataset.mode) mutate(() => request('/api/mp/mode', { mode: button.dataset.mode }));
 }));
 $('reset').addEventListener('click', () => mutate(() => request('/api/mp/reset', {})));
-function togglePause() { paused = !paused; $('pause').textContent = paused ? 'Resume' : 'Pause'; }
+function togglePause() {
+  if (state?.input_mode === 'replay') { replayAction(state.replay?.playing ? 'pause' : 'start'); return; }
+  paused = !paused; $('pause').textContent = paused ? 'Resume' : 'Pause';
+}
 $('pause').addEventListener('click', togglePause);
 document.addEventListener('keydown', event => {
   if (event.code === 'Space' && !['INPUT', 'SELECT', 'TEXTAREA', 'BUTTON'].includes(document.activeElement.tagName)) { event.preventDefault(); togglePause(); }
@@ -208,6 +234,93 @@ $('demo-keyword').addEventListener('click', () => mutate(() => request('/api/mp/
   type: 'keyword', keyword: $('demo-word').value, azimuth: +$('demo-azimuth').value, elevation: +$('demo-elevation').value, rms: 0.02,
 }), false));
 
+function timeLabel(value) {
+  const seconds = Math.max(0, Number.isFinite(value) ? value : 0);
+  return `${Math.floor(seconds / 60)}:${(seconds % 60).toFixed(1).padStart(4, '0')}`;
+}
+function setAudioPosition(position) {
+  const audio = $('replay-audio');
+  if (!Number.isFinite(position) || position < 0) return;
+  if (audio.readyState < 1) { pendingAudioPosition = position; return; }
+  try { audio.currentTime = position; pendingAudioPosition = null; }
+  catch { pendingAudioPosition = position; }
+}
+function updateReplayState(replay) {
+  if (!replay || state.input_mode !== 'replay') return;
+  const audio = $('replay-audio');
+  if (!audio.getAttribute('src')) audio.src = '/api/mp/replay-audio';
+  const position = Number.isFinite(replay.position) ? Math.max(0, replay.position) : 0;
+  const duration = Number.isFinite(replay.duration) ? Math.max(0, replay.duration) : 0;
+  if (replayEpoch === null && position > 0.1) replayNeedsRestart = true;
+  else if (replayEpoch !== null && replayEpoch !== state.epoch) {
+    replayNeedsRestart = false; audio.pause(); setAudioPosition(0);
+  }
+  if (replay.needs_restart) replayNeedsRestart = true;
+  replayEpoch = state.epoch;
+  replayAnchor = { position, received: performance.now() };
+  if (!replay.playing || replay.ended || replayNeedsRestart) audio.pause();
+  if (!replayNeedsRestart && Math.abs(audio.currentTime - position) > 0.22) setAudioPosition(position);
+  $('replay-source').textContent = replay.source_name || 'Selected audio recording';
+  $('replay-duration').textContent = timeLabel(duration);
+  $('replay-progress').max = duration || 1;
+  $('replay-play').disabled = busy || Boolean(replay.playing) || Boolean(replay.ended) || replayNeedsRestart;
+  $('replay-pause').disabled = busy || !replay.playing;
+  $('replay-restart').disabled = busy;
+  const direction = replay.simulated_direction || {};
+  const azimuth = Number.isFinite(direction.azimuth) ? direction.azimuth : 90;
+  const elevation = Number.isFinite(direction.elevation) ? direction.elevation : 0;
+  $('replay-details').textContent = `${replay.event_count || 0} detected transient candidates · ${replay.commands_sent || 0} control commands sent · assigned to ${replay.player_id || 'p1'} at ${azimuth}° azimuth, ${elevation}° elevation. Direction and player identity are assigned for this replay.`;
+  renderReplayProgress();
+}
+function renderReplayProgress() {
+  if (state?.input_mode !== 'replay' || !state.replay) return;
+  const replay = state.replay, audio = $('replay-audio');
+  const elapsed = replay.playing && !disconnected && !replayNeedsRestart ? (performance.now() - replayAnchor.received) / 1000 : 0;
+  const estimate = !audio.paused ? audio.currentTime : replayAnchor.position + elapsed;
+  const position = Math.max(0, Math.min(replay.duration || 0, estimate));
+  $('replay-progress').value = position;
+  $('replay-position').textContent = timeLabel(position);
+}
+async function replayAction(action) {
+  if (state?.input_mode !== 'replay' || busy) return;
+  if (action === 'start' && (replayNeedsRestart || state.replay?.ended)) {
+    notify('Restart the recording to synchronize the sound and game from the beginning.'); return;
+  }
+  const audio = $('replay-audio');
+  if (action !== 'start') { audio.pause(); stopAll(world); }
+  await mutate(async () => {
+    document.querySelectorAll('.replay-panel button').forEach(button => button.disabled = true);
+    if (action === 'start') {
+      setAudioPosition(state.replay?.position || 0);
+      audio.muted = $('replay-mute').checked;
+      // Called directly from a user gesture so audible playback is permitted.
+      await audio.play();
+    } else if (action === 'restart') setAudioPosition(0);
+    try { await request('/api/mp/replay', { action }); }
+    catch (error) { audio.pause(); stopAll(world); throw error; }
+  }, false);
+}
+$('replay-play').addEventListener('click', () => replayAction('start'));
+$('replay-pause').addEventListener('click', () => replayAction('pause'));
+$('replay-restart').addEventListener('click', () => replayAction('restart'));
+$('replay-mute').addEventListener('change', () => { $('replay-audio').muted = $('replay-mute').checked; });
+$('replay-audio').addEventListener('loadedmetadata', () => {
+  if (pendingAudioPosition !== null) setAudioPosition(pendingAudioPosition);
+});
+$('replay-audio').addEventListener('ended', () => { if (state?.input_mode === 'replay') stopAll(world); });
+$('replay-audio').addEventListener('waiting', () => {
+  if (state?.input_mode === 'replay' && state.replay?.playing && !busy) {
+    replayAction('pause');
+    notify('Playback paused while the audio buffers. Press Play recording to continue when it is ready.');
+  }
+});
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden && state?.input_mode === 'replay' && state.replay?.playing && !busy) replayAction('pause');
+});
+$('replay-audio').addEventListener('error', () => {
+  if (state?.input_mode === 'replay') notify('The recording could not be played. Check that the selected audio file is readable and supported by this browser.');
+});
+
 async function poll() {
   if (!busy) {
     const thisGeneration = generation;
@@ -224,8 +337,9 @@ async function poll() {
       skipRecoveryBacklog = false;
       if (batch.reset) rebuildWorld();
       for (const control of batch.controls) if (applyControl(world, control)) showControl(control);
+      if (state.input_mode === 'replay' && packet.replay) { state.replay = packet.replay; updateReplayState(packet.replay); }
       lastReply = performance.now(); disconnected = false;
-      $('connection').textContent = state.input_mode === 'demo' ? 'Connected · demo events' : 'Connected · live audio';
+      $('connection').textContent = state.input_mode === 'replay' ? 'Connected · audio file replay' : state.input_mode === 'demo' ? 'Connected · demo events' : 'Connected · live audio';
       $('connection').className = 'connected';
     } catch (error) {
       if (thisGeneration === generation) {
@@ -242,22 +356,29 @@ function holdConnection() {
   stopAll(world); disconnected = true; skipRecoveryBacklog = true; awaitingFreshInput = true;
   $('last-input').textContent = 'Connection interrupted. Movement is held until a fresh input arrives after reconnection.';
   $('resultant').textContent = 'Connection hold · 0.00 m/s';
+  if (state?.input_mode === 'replay') { $('replay-audio').pause(); replayNeedsRestart = true; }
 }
 
 function frame(now) {
   let dt = Math.min(0.1, Math.max(0, (now - lastFrame) / 1000)); lastFrame = now;
   if (world) {
     if (now - lastReply > 1000) holdConnection();
-    if (!paused && !disconnected) {
+    const replay = state?.input_mode === 'replay';
+    const replayRunning = !replay || (state.replay?.playing && !$('replay-audio').paused && !replayNeedsRestart);
+    if (!paused && !disconnected && replayRunning) {
       while (dt > 1e-6) { const h = Math.min(0.02, dt); step(world, h); dt -= h; }
     }
     renderer?.render(world, now / 1000);
     renderScores();
+    renderReplayProgress();
     const snakes = [...world.snakes.values()];
     if (world.won) setBanner(state.mode === 'cooperative' ? 'Room cleared!' : `${winners(world).map(playerName).join(' & ')} ${winners(world).length > 1 ? 'tie' : 'wins'}!`, 'Start a new round to play again.');
     else if (world.over) setBanner('Round over', 'All snakes have collided with themselves. Start a new round.');
     else if (paused) setBanner('Paused', 'Resume or press Space to continue.');
     else if (disconnected) setBanner('Waiting for the local server', 'Movement is held until a new control event arrives.');
+    else if (replay && replayNeedsRestart) setBanner('Restart to synchronize playback', 'The sound and game need to start together. Use Restart, then Play recording.');
+    else if (replay && state.replay?.ended) setBanner('Recording finished', 'Use Restart to replay the same audio and assigned direction.');
+    else if (replay && !state.replay?.playing) setBanner(state.replay?.position > 0 ? 'Replay paused' : 'Ready to replay your recording', 'Press Play recording to hear the sound and watch the snake together.');
     else if (awaitingFreshInput) setBanner('Connection restored', 'Send a fresh clap group or keyword to resume.');
     else if (!snakes.some(s => s.started)) setBanner(state.mode === 'cooperative' ? 'Clap together to begin' : 'Say your keyword to begin', state.input_mode === 'demo' ? 'Use the simulated input controls on the right.' : state.mode === 'cooperative' ? 'Register player directions first.' : 'Dragon · Rocket · Banana · Tiger');
     else setBanner(null);

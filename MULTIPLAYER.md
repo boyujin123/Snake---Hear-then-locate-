@@ -48,6 +48,55 @@ Demo controls pass through the same bridge, vector rules, event endpoint and
 game control code as live input. They bypass sound classification and spatial
 estimation; a successful demo is not a microphone separation measurement.
 
+## Recorded-audio replay / 录音回放
+
+Use a mono/stereo recording to test how recorded transient strength changes the
+shared snake's speed. This mode assigns one player's direction; it does not
+estimate direction or identify ten people from a phone recording.
+
+~~~bash
+python multiplayer_app.py --audio-file "recording.wav" --replay-azimuth 90
+~~~
+
+The separate replay page opens automatically. Select **Play recording** to hear
+the file and run the game together. **Pause** holds the sound and snake;
+**Restart** resets the room and recording, then waits for Play again. On Windows,
+drag a PCM WAV file onto **Multiplayer-Replay.cmd**. WAV replay needs only NumPy;
+M4A/MP3 and other compressed inputs also require FFmpeg and FFprobe on PATH and
+browser support for the chosen media format. A portable PCM WAV is recommended.
+
+Azimuth 0° is forward, 90° is right, 180° is backward and −90° is left;
+`--replay-elevation` sets the assigned vertical angle. The default replay
+direction is 90° right at elevation 0°. The live ten-player registration
+configuration is not changed by replay.
+
+The numeric detector uses RMS attacks, decay, broadband energy and spectral
+flatness to find **transient candidates**. It does not run the live ML clap
+classifier. Each candidate contributes its received RMS to the ordinary
+cooperative bridge, with the same 350 ms grouping and strongest-event-per-player
+rule. The default replay reference RMS is 0.12 (one player's 1 m/s contribution)
+and can be changed with `--replay-reference-rms`. Relative event levels are
+preserved; if decoding produces a peak above full scale, one global gain is
+applied to the entire recording.
+
+Between events the snake keeps its last heading and speed. Silence is not a
+stop command. Obstacles can stop actual movement while the requested speed is
+still positive. End of recording stops the snake. Keep the replay tab visible;
+hidden tabs or media buffering pause playback. After a connection interruption,
+use Restart to synchronize the sound and game. Use a single replay tab.
+
+For a numerical analysis or a portable conversion without launching the game:
+
+~~~bash
+python mp_audio_file.py "recording.m4a" --analyze
+python mp_audio_file.py "recording.m4a" --output replay_plan.json --write-wav recording.wav
+~~~
+
+These tools read local files only. Audio files and generated replay plans are
+not part of the source-code update. The file replay tests the input-to-control
+and game path; the eight-channel array, source separation and measured direction
+still require synchronized hardware recordings or a live test.
+
 ## Live input / 实物运行
 
 ~~~bash
@@ -182,12 +231,15 @@ rosters. Use --config to select a file.
 | multiplayer_speech.py | Keyword ownership and utterance-specific direction |
 | mp_bridge.py | Registration, grouping, modes, cursors and sessions |
 | mp_demo_sender.py | Hardware-free event sender |
+| mp_audio_file.py | Local audio decoding, transient candidates and portable WAV conversion |
+| mp_replay.py | Grouped recording timeline, playback state and HTTP byte ranges |
 | multiplayer_config*.json | Rosters, keywords and thresholds |
 | snake3d/multiplayer.html, .css, .js | New interface and multi-snake rendering |
 | snake3d/multiplayer_rules.mjs | Snake control and event lifecycle |
-| Multiplayer-Demo.cmd, Multiplayer-Live.cmd | Windows launchers |
+| Multiplayer-Demo.cmd, Multiplayer-Live.cmd, Multiplayer-Replay.cmd | Windows launchers |
 | requirements-multiplayer.txt | Original live dependencies plus Vosk |
 | tests/test_multiplayer*.py | DSP, speech, bridge, timing and HTTP regressions |
+| tests/test_audio_file.py, tests/test_audio_replay.py | File decoding, transient detection, replay timing and media serving |
 | snake3d/tests/test_multiplayer_rules.mjs | Frontend/game regressions |
 
 No new firmware or hardware is needed.
@@ -205,6 +257,8 @@ X-Array-UI: local.
 | POST /api/mp/reset | Restart the round, retain directions |
 | POST /api/mp/register | Arm one live player, or set a demo direction |
 | POST /api/mp/demo | Demo-only clap batch or keyword |
+| POST /api/mp/replay | File-replay start, pause or restart |
+| GET /api/mp/replay-audio | The selected recording, with HTTP byte-range support |
 
 Mode changes/resets create a new epoch. Old audio/recognition results cannot
 enter a new session or newly armed registration. Stream loss sends stop

@@ -55,6 +55,7 @@ class MultiplayerEngine(Engine):
         self.mp_audio_context = None
         self.mp_completed_end = None
         self.mp_onset_floor = None
+        self.replay = None
         if self.monitor is not None:
             self.monitor = _ClapTap(self.monitor, self._clap)
         if mode == "live" and speech_model is not None:
@@ -185,6 +186,17 @@ class MultiplayerEngine(Engine):
 
     def multiplayer_state(self):
         self.mp_last_poll = time.monotonic()
+        if self.replay is not None:
+            replay = self.replay.poll()
+            state = self.mp.snapshot()
+            state.update(input_mode="replay", replay=replay, ready=True,
+                         calibrated=False, boards=[False, False],
+                         clap_available=False, speech_available=False,
+                         status=replay["notice"], calibration="not_applicable",
+                         diagnostics={"warnings": [
+                             "Direction is assigned, not measured from this recording.",
+                             "Detected transients are not ML-verified claps."]})
+            return state
         original = self.snapshot()
         with self.lock:
             last_audio = self.last_audio
@@ -228,6 +240,46 @@ def multiplayer_handler_for(engine):
 
         def do_GET(self):
             url = urlsplit(self.path)
+            if url.path == "/api/mp/replay-audio":
+                if engine.replay is None:
+                    self.send_error(404)
+                    return
+                from mp_replay import byte_range
+                path = engine.replay.audio_path
+                size = path.stat().st_size
+                requested = self.headers.get("Range")
+                try:
+                    start, end = byte_range(requested, size)
+                except ValueError:
+                    self.send_response(416)
+                    self.send_header("Content-Range", f"bytes */{size}")
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                self.send_response(206 if requested else 200)
+                media = {".m4a": "audio/mp4", ".wav": "audio/wav", ".mp3": "audio/mpeg"}.get(
+                    path.suffix.lower(), mimetypes.guess_type(path.name)[0] or "application/octet-stream")
+                self.send_header("Content-Type", media)
+                self.send_header("Content-Length", str(end - start + 1))
+                self.send_header("Accept-Ranges", "bytes")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("X-Content-Type-Options", "nosniff")
+                if requested:
+                    self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+                self.end_headers()
+                with path.open("rb") as source:
+                    source.seek(start)
+                    remaining = end - start + 1
+                    while remaining:
+                        chunk = source.read(min(65536, remaining))
+                        if not chunk:
+                            break
+                        try:
+                            self.wfile.write(chunk)
+                        except (BrokenPipeError, ConnectionResetError):
+                            break
+                        remaining -= len(chunk)
+                return
             if url.path == "/api/mp/state":
                 self.send_json(engine.multiplayer_state())
                 return
@@ -235,8 +287,11 @@ def multiplayer_handler_for(engine):
                 try:
                     value = parse_qs(url.query).get("after", [None])[0]
                     after = None if value is None else int(value)
-                    engine.multiplayer_state()  # expire pending rounds and stop a disconnected input
-                    self.send_json(engine.mp.read_events(after))
+                    state = engine.multiplayer_state()
+                    packet = engine.mp.read_events(after)
+                    if "replay" in state:
+                        packet["replay"] = state["replay"]
+                    self.send_json(packet)
                 except ValueError as exc:
                     self.send_json({"error": str(exc)}, 400)
                 return
@@ -280,7 +335,16 @@ def multiplayer_handler_for(engine):
                 if not isinstance(request, dict):
                     raise ValueError("expected a JSON object")
                 path = urlsplit(self.path).path
-                if path == "/api/mp/mode":
+                if path == "/api/mp/replay":
+                    if engine.replay is None:
+                        raise ValueError("Start the server with --audio-file to use replay")
+                    engine.replay.action(request.get("action"))
+                elif engine.replay is not None:
+                    if path == "/api/mp/reset":
+                        engine.replay.action("restart")
+                    else:
+                        raise ValueError("Audio replay owns the controls; use Start, Pause or Restart")
+                elif path == "/api/mp/mode":
                     engine.mp.set_mode(request.get("mode"))
                 elif path == "/api/mp/reset":
                     engine.mp.reset()
@@ -316,12 +380,18 @@ def main():
     parser.add_argument("--config", type=Path, default=ROOT / "multiplayer_config.json")
     parser.add_argument("--mode", choices=("cooperative", "competitive"))
     parser.add_argument("--speech-model", type=Path)
+    parser.add_argument("--audio-file", type=Path, help="replay mono/stereo recorded transients with assigned direction")
+    parser.add_argument("--replay-azimuth", type=float, default=90., help="assigned replay direction, degrees clockwise from front")
+    parser.add_argument("--replay-elevation", type=float, default=0.)
+    parser.add_argument("--replay-reference-rms", type=float, default=.12, help="recorded RMS corresponding to 1 m/s before speed clipping")
     parser.add_argument("--no-browser", action="store_true")
     args = parser.parse_args()
     if (args.host or args.serial) and not args.live:
         parser.error("--host and --serial require --live")
     if args.host and args.serial:
         parser.error("Use either --host or --serial, not both")
+    if args.audio_file and (args.live or args.mode == "competitive"):
+        parser.error("--audio-file is a separate cooperative transient replay; omit --live/competitive")
     if not 0 <= args.port <= 65535:
         parser.error("--port must be from 0 to 65535")
     try:
@@ -329,11 +399,22 @@ def main():
         if args.mode is not None:
             config["mode"] = args.mode
         model = Localizer(args.array)
-    except (OSError, TypeError, ValueError, KeyError) as exc:
+        plan = None
+        if args.audio_file:
+            from mp_audio_file import build_replay_plan
+            from mp_replay import replay_config
+            plan = build_replay_plan(args.audio_file, azimuth=args.replay_azimuth,
+                                     elevation=args.replay_elevation,
+                                     reference_rms=args.replay_reference_rms)
+            config = replay_config(config, plan)
+    except (OSError, TypeError, ValueError, KeyError, RuntimeError) as exc:
         parser.error(str(exc))
     default_model = ROOT / "models" / MODEL_NAME
     speech_model = args.speech_model or (default_model if default_model.is_dir() else None)
     engine = MultiplayerEngine("live" if args.live else "demo", model, config, speech_model)
+    if plan is not None:
+        from mp_replay import AudioReplay, compile_controls
+        engine.replay = AudioReplay(engine.mp, plan, compile_controls(plan, config), args.audio_file)
     try:
         server = ThreadingHTTPServer(("127.0.0.1", args.port), multiplayer_handler_for(engine))
     except OSError as exc:
@@ -345,7 +426,8 @@ def main():
             worker = threading.Thread(target=engine.start_live, args=(args,), daemon=True)
             worker.start()
         url = f"http://127.0.0.1:{server.server_port}/snake3d/multiplayer.html"
-        print(f"Open {url} | {'LIVE' if args.live else 'DEMO (simulated inputs)'} | Ctrl+C to stop",
+        label = "AUDIO REPLAY (assigned direction)" if plan else ("LIVE" if args.live else "DEMO (simulated inputs)")
+        print(f"Open {url} | {label} | Ctrl+C to stop",
               flush=True)
         if not args.no_browser:
             webbrowser.open(url)

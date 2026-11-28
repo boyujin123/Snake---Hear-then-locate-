@@ -28,12 +28,22 @@
         <canvas id="cv" aria-label="Three-dimensional LiDAR snake game"></canvas>
         <div class="stage-meta"><span>LiDAR room · shared arena</span><span>Objects left <b id="objects-left">—</b></span></div>
         <div id="banner" class="banner"><strong id="banner-title">Loading the room…</strong><span id="banner-subtitle">Connecting to the local audio server</span></div>
-        <div class="stage-key"><span class="key-food"></span>Objects +5 <span class="key-pellet"></span>Pellets +1 <span>Space · pause</span></div>
+        <div class="stage-key"><span class="key-food"></span>Objects +5 <span class="key-pellet"></span>Pellets +1 <span id="keyboard-help">Space · pause</span></div>
       </div>
       <div class="bottomline"><span id="connection" role="status">Connecting to local server…</span><span id="resultant">Waiting for input</span></div>
       <p id="arena-help" class="hint">The view stays fixed. Right is right; forward goes into the room; up increases height.</p>
     </section>
     <aside>
+      <section class="panel replay-panel" id="replay-panel" hidden>
+        <p class="eyebrow">YOUR AUDIO RECORDING</p><h2>Watch the recording steer</h2>
+        <p id="replay-source" class="replay-source"></p>
+        <progress id="replay-progress" max="1" value="0" aria-label="Recording playback progress"></progress>
+        <div class="replay-progress-labels"><span id="replay-position">0:00.0</span><span id="replay-duration">0:00.0</span></div>
+        <div class="button-row"><button type="button" id="replay-play" class="primary">Play recording</button><button type="button" id="replay-pause" disabled>Pause</button><button type="button" id="replay-restart">Restart</button></div>
+        <label class="replay-mute"><input type="checkbox" id="replay-mute"> Mute the recording</label>
+        <p id="replay-details" class="hint"></p>
+        <audio id="replay-audio" preload="metadata"></audio>
+      </section>
       <section class="panel intro">
         <p class="eyebrow">HOW TO PLAY</p><h2 id="control-title">Ten directions. One snake.</h2>
         <p id="control-help">Each player registers a direction with one solo clap. During play, clap strength weights those fixed directions. The sum steers the shared snake; equal opposing contributions stop it.</p>
